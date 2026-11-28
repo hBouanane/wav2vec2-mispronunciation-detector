@@ -64,6 +64,14 @@ def cut_wave(wave, cut_sample):
     return np.concatenate([piece, np.zeros(int(0.05 * SR), dtype=np.float32)])
 
 
+SHORT_VOWELS = {"a", "u", "i", "A", "U", "I"}
+
+
+def ends_on_short_vowel(tgt):
+    phones = tgt.replace("<sil>", " ").split()
+    return bool(phones) and phones[-1] in SHORT_VOWELS
+
+
 def decode_audio(audio):
     wave, sr = sf.read(io.BytesIO(audio["bytes"]), dtype="float32", always_2d=False)
     if wave.ndim > 1:
@@ -154,6 +162,8 @@ class RowGroupShuffle(IterableDataset):
                                 continue  # label does not match the audio
                             if key in self.cuts and rng.random() < self.cfg.cut_p:
                                 cut = self.cuts[key]
+                            if cut is None and self.cfg.drop_vowel_final and ends_on_short_vowel(row[t]):
+                                continue  # unreliable ending, and no cut version to use instead
                         pool.append((row[a], row[r], row[t], f"{kind}:{name}:{rg}:{j}" + (":cut" if cut else ""), cut))
                 rng.shuffle(pool)
                 for audio, ref, tgt, src, cut in pool:

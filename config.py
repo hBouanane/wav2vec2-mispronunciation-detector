@@ -23,6 +23,9 @@ class Config:
     cut_p: float = 0.3               # probability of using the cut version of a clip that has one
     judge: str = ""                  # judge_*.parquet: per-clip model-vs-label PER for native clips
     native_max_per: float = 1.0      # drop native clips whose judge PER is above this (1.0 = keep all)
+    # drop native clips that are used uncut and whose label ends on a short vowel (speakers mostly
+    # stop on sukun, so those endings are unreliable); cut clips and labels ending on sukun are kept
+    drop_vowel_final: bool = False
 
     # --- augmentation (training only)
     speed_p: float = 0.5             # probability of speed perturbation
