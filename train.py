@@ -142,6 +142,11 @@ def evaluate(model, dev, collate, vocab, acc, a):
         lab = [" ".join(vocab.decode(dev[i]["label"])) for i in sel]
         hyp = [" ".join(preds[i]) or "<empty>" for i in sel]
         r = {"per": jiwer.wer(lab, hyp)}
+        # utterance-final short vowels: does the model keep them (vs dropping to sukun)?
+        fv = [i for i in sel if dev[i]["label"] and vocab.phones[dev[i]["label"][-1]] in ("a", "u", "i", "A", "U", "I")]
+        if fv:
+            r["final_vowel"] = float(np.mean([bool(preds[i]) and preds[i][-1] == vocab.phones[dev[i]["label"][-1]]
+                                              for i in fv]))
         if any(dev[i]["ref"] != dev[i]["label"] for i in sel):  # MDD needs at least one real error
             m = official_mdd([dev[i]["id"] for i in sel], [vocab.decode(dev[i]["ref"]) for i in sel],
                              [vocab.decode(dev[i]["label"]) for i in sel], [preds[i] for i in sel], a.mdd_eval,
@@ -166,12 +171,20 @@ def main():
 
     model, extractor = build_model(cfg, vocab)
     if cfg.init_from:
-        path = cfg.init_from
-        if not os.path.exists(path):  # Hub repo id
-            from huggingface_hub import hf_hub_download
-            path = hf_hub_download(cfg.init_from, "best_model.pt")
-        sd = torch.load(path, map_location="cpu")
-        model.load_state_dict({k.removeprefix("module."): v for k, v in sd.items()})
+        if os.path.exists(cfg.init_from):                       # local best_model.pt
+            sd = torch.load(cfg.init_from, map_location="cpu")
+        else:                                                   # Hub repo: training checkpoint or published model
+            from huggingface_hub import HfApi, hf_hub_download
+            files = HfApi().list_repo_files(cfg.init_from)
+            if "best_model.pt" in files:
+                sd = torch.load(hf_hub_download(cfg.init_from, "best_model.pt"), map_location="cpu")
+            else:                                               # save_pretrained format (model.safetensors)
+                from safetensors.torch import load_file
+                sd = load_file(hf_hub_download(cfg.init_from, "model.safetensors"))
+        missing, unexpected = model.load_state_dict({k.removeprefix("module."): v for k, v in sd.items()}, strict=False)
+        missing = [k for k in missing if not k.endswith("masked_spec_embed")]
+        if missing or unexpected:
+            raise RuntimeError(f"--init-from {cfg.init_from} does not fit: missing {missing[:5]}, unexpected {unexpected[:5]}")
         print(f"initialised weights from {cfg.init_from}")
     is_head = lambda n: n.startswith(("lm_head", "level_to_lm_head"))
     head = [p for n, p in model.named_parameters() if is_head(n) and p.requires_grad]
@@ -259,7 +272,7 @@ def main():
         if s % cfg.eval_every == 0 and acc.is_main_process:
             res = evaluate(unwrapped, dev, collate, vocab, acc, a)
             acc.print(f"[dev step {s}] " + " | ".join(
-                f"{k}: PER {r['per']:.4f}" + (f" F1 {r['f1']:.4f} P {r['precision']:.3f} R {r['recall']:.3f} "
+                f"{k}: PER {r['per']:.4f}" + (f" final-vowel {r['final_vowel']:.3f}" if "final_vowel" in r else "") + (f" F1 {r['f1']:.4f} P {r['precision']:.3f} R {r['recall']:.3f} "
                                               f"FA {r['FA']:.3f}" if "f1" in r else "") for k, r in res.items()), flush=True)
             if wb is not None:
                 wb.log({"train/step": s, **{f"dev_{k}/{m}": v for k, r in res.items() for m, v in r.items()}})

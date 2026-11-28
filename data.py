@@ -16,6 +16,7 @@ import os
 import zlib
 
 import numpy as np
+import pandas as pd
 import pyarrow.parquet as pq
 import soundfile as sf
 import torch
@@ -38,6 +39,29 @@ def expand(pattern):
     for f in files:  # the same data attached twice must not be read twice
         unique.setdefault(os.path.basename(f), f)
     return sorted(unique.values())
+
+
+def read_tables(pattern):
+    """Concatenate parquet tables matching a local glob or an hf://datasets/owner/repo/... glob."""
+    if not pattern:
+        return pd.DataFrame()
+    if pattern.startswith("hf://"):
+        from huggingface_hub import HfFileSystem
+        fs = HfFileSystem()
+        files = ["hf://" + f for f in sorted(fs.glob(pattern[len("hf://"):]))]
+    else:
+        files = sorted(glob.glob(pattern, recursive=True))
+    if not files:
+        raise FileNotFoundError(f"no tables match {pattern}")
+    return pd.concat([pd.read_parquet(f) for f in files], ignore_index=True)
+
+
+def cut_wave(wave, cut_sample):
+    """Audio up to the cut, 10 ms fade-out, 50 ms of silence (see make_cuts.py)."""
+    piece = wave[:cut_sample].copy()
+    fade = min(160, len(piece))
+    piece[-fade:] *= np.linspace(1, 0, fade, dtype=np.float32)
+    return np.concatenate([piece, np.zeros(int(0.05 * SR), dtype=np.float32)])
 
 
 def decode_audio(audio):
@@ -88,6 +112,17 @@ class RowGroupShuffle(IterableDataset):
         if cfg.target == "qps":  # targets for muaalem's own phoneme + tafkheem heads
             from muaalem import QPSVocab
             self.qps = QPSVocab()
+        # native clips whose label disagrees too much with what a trained model hears (make_cuts.py)
+        self.exclude = set()
+        if cfg.judge and cfg.native_max_per < 1.0:
+            j = read_tables(cfg.judge)
+            self.exclude = set(map(tuple, j.loc[j["per"] > cfg.native_max_per, ["file", "row_group", "row"]].values.tolist()))
+        # native clips that can be cut to end on a pronounced vowel (make_cuts.py)
+        self.cuts = {}
+        if cfg.cuts and cfg.cut_p > 0:
+            c = read_tables(cfg.cuts)
+            self.cuts = {(f, int(g), int(r)): (int(k), int(s)) for f, g, r, k, s in
+                         c[["file", "row_group", "row", "k", "cut_sample"]].values.tolist()}
 
     def __iter__(self):
         info = get_worker_info()
@@ -109,23 +144,35 @@ class RowGroupShuffle(IterableDataset):
                     cols = list(dict.fromkeys([a, r, t] + (["label"] if keep_label else [])))
                     tab = handles[path].read_row_group(rg, columns=cols)
                     name = path.replace("\\", "/").split("/")[-1]
-                    for row in tab.to_pylist():
+                    for j, row in enumerate(tab.to_pylist()):
                         if keep_label and row["label"] != keep_label:
                             continue  # e.g. --tts-labels original: skip clips with injected errors
-                        pool.append((row[a], row[r], row[t], f"{kind}:{name}:{rg}"))
+                        cut = None
+                        if kind == "native":
+                            key = (name, rg, j)
+                            if key in self.exclude:
+                                continue  # label does not match the audio
+                            if key in self.cuts and rng.random() < self.cfg.cut_p:
+                                cut = self.cuts[key]
+                        pool.append((row[a], row[r], row[t], f"{kind}:{name}:{rg}:{j}" + (":cut" if cut else ""), cut))
                 rng.shuffle(pool)
-                for audio, ref, tgt, src in pool:
-                    ex = self.featurize(audio, ref, tgt, rng)
+                for audio, ref, tgt, src, cut in pool:
+                    ex = self.featurize(audio, ref, tgt, rng, cut)
                     if ex is not None:
-                        ex["src"] = src  # dataset:file:row_group, for diagnostics only
+                        ex["src"] = src  # dataset:file:row_group:row[:cut], for diagnostics only
                         yield ex
             epoch += 1
 
-    def featurize(self, audio, ref, tgt, rng):
+    def featurize(self, audio, ref, tgt, rng, cut=None):
         label = self.vocab.encode(tgt)
         if not label:
             return None
         wave = decode_audio(audio)
+        if cut is not None:  # end the clip right after the k-th phoneme (a pronounced short vowel)
+            k, cut_sample = cut
+            wave = cut_wave(wave, cut_sample)
+            label = label[:k + 1]
+            ref = " ".join(tgt.replace("<sil>", " ").split()[:k + 1])
         if self.train:
             wave = augment(wave, self.cfg, rng)
         if len(wave) > self.cfg.max_seconds * SR:

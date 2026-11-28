@@ -18,6 +18,11 @@ class Config:
     # which Iqra_TTS clips to train on: "all", "original" (correctly read verses only, no injected
     # errors) or "augmented". The dev set is unaffected (it always holds both kinds).
     tts_labels: str = "all"
+    # tables from make_cuts.py (local glob or hf://datasets/owner/repo/*.parquet)
+    cuts: str = ""                   # cuts_*.parquet: native clips cut to end on a pronounced vowel
+    cut_p: float = 0.3               # probability of using the cut version of a clip that has one
+    judge: str = ""                  # judge_*.parquet: per-clip model-vs-label PER for native clips
+    native_max_per: float = 1.0      # drop native clips whose judge PER is above this (1.0 = keep all)
 
     # --- augmentation (training only)
     speed_p: float = 0.5             # probability of speed perturbation
